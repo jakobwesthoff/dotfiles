@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude Code status line script
-# Displays: [Account] [Model] │ [Directory] [Circle Bar] [%] [Tokens] [Rate Limit] [Cost]
+# Displays: [Account] [Model (Window)] │ [Directory] [Circle Bar] [%] [Tokens] [Rate Limit] [Cost]
 #
 # VERSION DETECTION:
 #   Real-time mode  (Claude Code >= 2.1.72): context_window.used_percentage is present in JSON
@@ -26,10 +26,13 @@ RED='\033[31m'
 input=$(cat)
 
 model_name=$(echo "$input" | jq -r '.model.display_name // "Unknown Model"')
+model_id=$(echo "$input" | jq -r '.model.id // ""')
 cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // "?"')
+project_dir=$(echo "$input" | jq -r '.workspace.project_dir // ""')
 transcript_path=$(echo "$input" | jq -r '.transcript_path // ""')
 context_window_size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
 used_pct_raw=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
+total_input_tokens=$(echo "$input" | jq -r '.context_window.total_input_tokens // empty')
 session_cost=$(echo "$input" | jq -r '.cost.total_cost_usd // 0')
 rate_limit_pct=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
 rate_limit_resets_at=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // empty')
@@ -70,18 +73,124 @@ else
 fi
 
 # =========================================================
+# Resolve the auto-compact window
+#
+# Claude Code compacts at a window that can be far smaller than
+# the model's context window (400k for a 1M model by default), and
+# the statusline JSON does not carry it. The steps below rebuild
+# Claude Code's own resolution (traced in the 2.1.334 binary):
+#
+#   1. CLAUDE_CODE_AUTO_COMPACT_WINDOW
+#   2. autoCompactWindow from the settings files, highest
+#      precedence first. Within one file the per-model value under
+#      modelSettings replaces the top-level one.
+#   3. "auto" or nothing set: the model's
+#      runtime.default_auto_compact_window from the cached model
+#      catalog, else 400000.
+#
+# The result is capped at the model's context window. Claude Code
+# checks server-side client data and experiment flags before all
+# of these, and those are never written to disk, so a server-side
+# override shows up in /context but not here.
+# =========================================================
+
+# Claude Code ignores windows below this, see the autoCompactWindow
+# description in its settings schema.
+AUTOCOMPACT_WINDOW_MIN=100000
+AUTOCOMPACT_WINDOW_DEFAULT=400000
+
+config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+config_dir="${config_dir%/}"
+
+# Settings key the per-model entries use: the canonical model name.
+# Claude Code also matches dated and [1m] spellings to it.
+# TODO: Bedrock and Vertex model ids are not mapped to their
+# canonical name.
+model_key="${model_id%\[1m\]}"
+model_key=$(printf '%s' "$model_key" | sed -E 's/-[0-9]{8}$//')
+
+is_valid_window() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$AUTOCOMPACT_WINDOW_MIN" ]
+}
+
+autocompact_window=""
+autocompact_source=""
+
+if is_valid_window "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}"; then
+    autocompact_window="$CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    autocompact_source="env"
+fi
+
+if [ -z "$autocompact_window" ]; then
+    settings_files=("/Library/Application Support/ClaudeCode/managed-settings.json")
+    if [ -n "$project_dir" ]; then
+        settings_files+=("$project_dir/.claude/settings.local.json" "$project_dir/.claude/settings.json")
+    fi
+    settings_files+=("$config_dir/settings.json")
+
+    # The first file that sets a value for this model decides, also
+    # when that value is "auto". A number below the minimum counts as
+    # unset, as Claude Code rejects it.
+    for settings_file in "${settings_files[@]}"; do
+        [ -f "$settings_file" ] || continue
+        setting=$(jq -r --arg m "$model_key" \
+            '(.modelSettings[$m].autoCompactWindow // .autoCompactWindow) // empty' \
+            "$settings_file" 2>/dev/null)
+        if [ "$setting" = "auto" ]; then
+            autocompact_source="auto"
+            break
+        elif is_valid_window "$setting"; then
+            autocompact_window="$setting"
+            autocompact_source="settings"
+            break
+        fi
+    done
+fi
+
+if [ -z "$autocompact_window" ]; then
+    # The catalog file is named after the account, so take the
+    # newest one when several accounts used this config directory.
+    catalog_file=$(find "$config_dir/cache/model-catalog" -maxdepth 1 -name '*-cc.json' \
+        -exec ls -t {} + 2>/dev/null | head -n 1)
+    catalog_window=""
+    if [ -n "$catalog_file" ]; then
+        catalog_window=$(jq -r --arg m "$model_key" \
+            '.catalog.config.models[]? | select(.id == $m) | .runtime.default_auto_compact_window // empty' \
+            "$catalog_file" 2>/dev/null | head -n 1)
+    fi
+    if is_valid_window "$catalog_window"; then
+        autocompact_window="$catalog_window"
+        autocompact_source="${autocompact_source:-auto}(catalog)"
+    else
+        autocompact_window="$AUTOCOMPACT_WINDOW_DEFAULT"
+        autocompact_source="${autocompact_source:-auto}(default)"
+    fi
+fi
+
+if [ "$autocompact_window" -gt "$context_window_size" ]; then
+    autocompact_window="$context_window_size"
+fi
+
+# =========================================================
 # Compute absolute token counts
 #
-# Claude Code reserves a fixed-size autocompact buffer that is
-# not exposed in the statusline JSON. The value below is derived
-# from /context output (33k tokens, independent of window size).
+# Compaction fires below the auto-compact window: Claude Code
+# keeps room for output tokens plus a buffer. /context lists the
+# sum as "Autocompact buffer", 33k at both 1M and 400k windows.
 # =========================================================
 
 AUTOCOMPACT_BUFFER_TOKENS=33000
 
-used_tokens=$(awk -v pct="$raw_used" -v size="$context_window_size" \
-    'BEGIN { printf "%.0f", (pct / 100) * size }')
-effective_tokens=$((context_window_size - AUTOCOMPACT_BUFFER_TOKENS))
+# used_percentage is rounded to whole percent of the full context
+# window, which is 10k tokens on a 1M model. total_input_tokens is
+# the exact count and is present whenever used_percentage is.
+if [ "$mode" = "REALTIME" ] && [[ "$total_input_tokens" =~ ^[0-9]+$ ]]; then
+    used_tokens="$total_input_tokens"
+else
+    used_tokens=$(awk -v pct="$raw_used" -v size="$context_window_size" \
+        'BEGIN { printf "%.0f", (pct / 100) * size }')
+fi
+effective_tokens=$((autocompact_window - AUTOCOMPACT_BUFFER_TOKENS))
 
 # Usage percentage relative to effective (usable) capacity, capped at 100
 used=$(awk -v u="$used_tokens" -v e="$effective_tokens" 'BEGIN {
@@ -94,8 +203,8 @@ used=$(awk -v u="$used_tokens" -v e="$effective_tokens" 'BEGIN {
 # Debug log (written to stderr so it appears separately from status output)
 # =========================================================
 
->&2 printf "[statusline] mode=%s used_tokens=%s effective_tokens=%s used=%s%%\n" \
-    "$mode" "$used_tokens" "$effective_tokens" "$used"
+>&2 printf "[statusline] mode=%s used_tokens=%s autocompact_window=%s source=%s effective_tokens=%s used=%s%%\n" \
+    "$mode" "$used_tokens" "$autocompact_window" "$autocompact_source" "$effective_tokens" "$used"
 
 # =========================================================
 # Build circle progress bar (10 circles, ● filled / ○ empty)
@@ -126,7 +235,8 @@ for ((i=0; i<empty;  i++)); do bar="${bar}○"; done
 format_tokens() {
     local tokens="$1"
     if [ "$tokens" -ge 1000000 ]; then
-        awk -v t="$tokens" 'BEGIN { printf "%.1fM", t / 1000000 }'
+        # "1M" rather than "1.0M" for whole millions
+        awk -v t="$tokens" 'BEGIN { s = sprintf("%.1f", t / 1000000); sub(/\.0$/, "", s); printf "%sM", s }'
     elif [ "$tokens" -ge 1000 ]; then
         awk -v t="$tokens" 'BEGIN { printf "%.0fk", t / 1000 }'
     else
@@ -135,6 +245,10 @@ format_tokens() {
 }
 
 token_display="$(format_tokens "$used_tokens") / $(format_tokens "$effective_tokens")"
+
+# The model label carries the full context window, as the token
+# display above measures against the auto-compact window.
+model_label="${model_name} ($(format_tokens "$context_window_size"))"
 
 # Yellow warning when token usage exceeds 262k
 TOKEN_WARNING=262144
@@ -338,9 +452,6 @@ done
 # follow the terminal theme.
 # =========================================================
 
-config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-config_dir="${config_dir%/}"
-
 case "$config_dir" in
     "$HOME/.claude-jakob")
         # Private: user icon on yellow
@@ -369,12 +480,12 @@ badge="${badge}\033[3${badge_color}m"$''"${RESET}"
 
 # =========================================================
 # Render the status line
-# Format: [Account] [Model] │ [Directory]   [Bar] [%] [Tokens]  [Rate ▄ N% (Xpm)]  [$Cost]
+# Format: [Account] [Model (Window)] │ [Directory]   [Bar] [%] [Tokens]  [Rate ▄ N% (Xpm)]  [$Cost]
 # =========================================================
 
 printf "%b ${DIM}%s${RESET} │ ${DIM}%s${RESET}   ${bar_color}%s${RESET} ${DIM}%s%%${RESET}  ${token_color}%s${RESET}%b  ${DIM}[%s]${RESET}\n" \
     "$badge" \
-    "$model_name" \
+    "$model_label" \
     "$display_dir" \
     "$bar" \
     "$used" \
