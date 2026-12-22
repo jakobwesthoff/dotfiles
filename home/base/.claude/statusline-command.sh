@@ -181,9 +181,10 @@ fi
 
 AUTOCOMPACT_BUFFER_TOKENS=33000
 
-# used_percentage is rounded to whole percent of the full context
-# window, which is 10k tokens on a 1M model. total_input_tokens is
-# the exact count and is present whenever used_percentage is.
+# total_input_tokens is the exact count and is present whenever
+# used_percentage is. used_percentage is rounded to whole percent, and
+# Claude Code 2.1.355 measures it against the auto-compact window, so
+# it does not go together with context_window_size.
 if [ "$mode" = "REALTIME" ] && [[ "$total_input_tokens" =~ ^[0-9]+$ ]]; then
     used_tokens="$total_input_tokens"
 else
