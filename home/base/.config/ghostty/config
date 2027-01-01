@@ -135,9 +135,12 @@ shell-integration-features = no-cursor,ssh-terminfo,ssh-env
 
 ## Cursor trail
 #
+# Off while I try out whether I need it. To switch it on, uncomment both
+# lines.
+#
 # The cooldown is an option of my patched build. Without it, a custom shader
 # makes Ghostty redraw the focused terminal on every display refresh, also
 # when nothing changes. It has to be longer than the trail itself, which
 # takes 300 ms.
-custom-shader="./shaders/cursor_blaze_tapered_modified.glsl"
-custom-shader-animation-cooldown = 500ms
+# custom-shader="./shaders/cursor_blaze_tapered_modified.glsl"
+# custom-shader-animation-cooldown = 500ms
