@@ -86,6 +86,29 @@ cursor-style-blink = false
 # Eventhough not the macos default quit after last window was closed
 quit-after-last-window-closed = true
 
+# Ghostty build on macOS
+#
+# /Applications/Ghostty.app is my own build: a Ghostty release plus fixes
+# that no release contains yet.
+#
+#   Base:     v1.4.0
+#   Patchset: branch patched-1.4.0 of github.com/jakobwesthoff/ghostty
+#   Checkout: ~/Development/github/jakobwesthoff/ghostty
+#   Build:    zig build -Doptimize=ReleaseFast
+#
+# The README of the patchset branch lists every patch, why it is needed
+# and its upstream status. `ghostty +version` names the branch and commit
+# of the installed build.
+#
+# The updater would replace this build with an official one and bring the
+# fixed faults back.
+auto-update = off
+
+# A manual update check offers releases only, no nightly builds. Each new
+# release gets its own patched-<version> branch with the patches it still
+# lacks.
+auto-update-channel = stable
+
 # Fix CMD+left/right home/end mapping with tmux and CTRL+A prefix
 #
 keybind = cmd+left=esc:OH
